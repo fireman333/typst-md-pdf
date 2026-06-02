@@ -1,0 +1,171 @@
+#!/bin/bash
+# typst-md-pdf — convert Markdown to a polished, selection-friendly PDF via pandoc + typst.
+#
+#   typst-md-pdf --files "a.md b.md" --title "My Report" --style report
+#   typst-md-pdf --dir ./notes --title "Lecture Notes" --style textbook --order alpha
+#
+# Why typst (not Chrome / wkhtmltopdf): Chrome-printed PDFs have a broken text
+# selection box — selecting one line jumps across lines in Preview / PDF Expert.
+# typst emits proper per-line text runs, so selection is clean. typst also
+# generates the in-document TOC and the side-panel bookmarks (PDF /Outlines)
+# natively from headings, so bookmark page numbers are always exact.
+#
+# Built-in Traditional-Chinese / CJK support: a cross-platform CJK font stack,
+# automatic CJK line-breaking (lang:zh), and removal of the stray spaces that
+# pandoc introduces when a CJK paragraph is hard-wrapped.
+#
+# Dependencies: pandoc, typst. (pdfinfo / python3+pymupdf optional, for the
+# page-count / outline-count report only.)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PRESETS_DIR="${SCRIPT_DIR}/presets"
+INJECT="${SCRIPT_DIR}/lib/inject_style.py"
+
+usage() {
+  cat <<'EOF'
+typst-md-pdf — Markdown → PDF via pandoc + typst (selection-friendly, CJK-ready)
+
+USAGE:
+  typst-md-pdf --title <t> (--files "f1.md f2.md" | --dir <path>) [options]
+
+REQUIRED:
+  --title <t>          PDF cover title + default filename (CJK ok)
+  --files "<f1 f2>"    explicit space-separated file list
+    or
+  --dir <path>         a folder of .md files
+
+OPTIONS:
+  --style <name>       report (default) | handoff | textbook
+  --order <mode>       readme (default) | alpha | manual   (only for --dir)
+  --toc-depth <N>      0 = no TOC/bookmarks; default 2 (H1 + H2)
+  --output <path>      output PDF path (default <dir>/<title>.pdf)
+  -h, --help           this help
+
+PRESETS:
+  report    navy academic look, striped tables (10.5pt)
+  handoff   compact black & white (10pt)
+  textbook  large cream-background study notes, double-rule H1 (12pt)
+
+Edit presets/*.typ to tweak colours/sizes (plain typst show-rules).
+EOF
+}
+
+DIR=""; TITLE=""; STYLE="report"; ORDER="readme"; FILES=""; OUTPUT=""; TOC_DEPTH=2
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dir)       DIR="$2"; shift 2 ;;
+    --title)     TITLE="$2"; shift 2 ;;
+    --style)     STYLE="$2"; shift 2 ;;
+    --order)     ORDER="$2"; shift 2 ;;
+    --files)     FILES="$2"; shift 2 ;;
+    --output)    OUTPUT="$2"; shift 2 ;;
+    --toc-depth) TOC_DEPTH="$2"; shift 2 ;;
+    -h|--help)   usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; echo "Run 'typst-md-pdf --help'." >&2; exit 2 ;;
+  esac
+done
+
+[[ -z "$TITLE" ]] && { echo "ERROR: --title required (see --help)" >&2; exit 2; }
+[[ -z "$DIR" && -z "$FILES" ]] && { echo "ERROR: --dir or --files required (see --help)" >&2; exit 2; }
+
+# Resolve files to ABSOLUTE paths + work dir, BEFORE cd (so relative --files args
+# like "examples/a.md" still resolve after we change directory).
+declare -a FILE_LIST=()
+if [[ -n "$FILES" ]]; then
+  for f in $FILES; do
+    [[ ! -f "$f" ]] && { echo "ERROR: file not found: $f" >&2; exit 1; }
+    FILE_LIST+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")")
+  done
+  WORK_DIR="$(dirname "${FILE_LIST[0]}")"
+else
+  WORK_DIR="$(cd "$DIR" && pwd)"
+fi
+cd "$WORK_DIR"
+
+# --dir mode: collect .md from this folder (README order, else alpha)
+if [[ ${#FILE_LIST[@]} -eq 0 && "$ORDER" == "readme" && -f "README.md" ]]; then
+  while IFS= read -r f; do
+    [[ -f "$f" ]] && FILE_LIST+=("$(pwd)/$f")
+  done < <(grep -oE '\([^)]+\.md\)' README.md | sed 's/^(//;s/)$//' | grep -v '^README\.md$')
+  if [[ ${#FILE_LIST[@]} -eq 0 ]]; then
+    echo "WARN: README.md has no .md links, falling back to alpha order" >&2
+    ORDER="alpha"
+  fi
+fi
+if [[ ${#FILE_LIST[@]} -eq 0 && "$ORDER" == "alpha" ]]; then
+  while IFS= read -r f; do
+    FILE_LIST+=("$(pwd)/$f")
+  done < <(ls *.md 2>/dev/null | grep -v '^README\.md$' | grep -v '^_merged\.md$' | sort)
+fi
+[[ ${#FILE_LIST[@]} -eq 0 ]] && { echo "ERROR: no .md files found in $WORK_DIR" >&2; exit 1; }
+
+# Resolve style preset
+PRESET_FILE="${PRESETS_DIR}/${STYLE}.typ"
+[[ ! -f "$PRESET_FILE" ]] && { echo "ERROR: style '$STYLE' not found (report|handoff|textbook)" >&2; exit 2; }
+
+[[ -z "$OUTPUT" ]] && OUTPUT="${WORK_DIR}/${TITLE}.pdf"
+
+# Dependencies
+command -v pandoc >/dev/null || { echo "ERROR: pandoc not installed (https://pandoc.org/installing.html)" >&2; exit 1; }
+command -v typst  >/dev/null || { echo "ERROR: typst not installed (https://github.com/typst/typst#installation)" >&2; exit 1; }
+
+# Optional python3 with PyMuPDF — for the outline-count line only.
+PYFITZ=""
+if command -v python3 >/dev/null && python3 -c "import fitz" >/dev/null 2>&1; then
+  PYFITZ="python3"
+fi
+
+MERGED_MD="${WORK_DIR}/_merged.md"
+MERGED_TYP="${WORK_DIR}/_merged.typ"
+
+echo "📄 typst-md-pdf"
+echo "  files:      ${#FILE_LIST[@]}   style: $STYLE   toc-depth: $TOC_DEPTH"
+echo "  output:     $OUTPUT"
+echo
+
+# Step 1: merge markdown — metadata title becomes the cover; page-break between files.
+{
+  for i in "${!FILE_LIST[@]}"; do
+    f="${FILE_LIST[$i]}"
+    if [[ $i -gt 0 ]]; then
+      printf '\n```{=typst}\n#pagebreak()\n```\n\n'
+    fi
+    cat "$f"; echo
+  done
+} > "$MERGED_MD"
+
+# Step 2: pandoc -> typst
+PANDOC_ARGS=(
+  -f markdown -t typst --standalone
+  --metadata title="$TITLE"
+  --metadata date="$(date +%Y-%m-%d)"
+  -V papersize=a4
+  -o "$MERGED_TYP"
+)
+[[ "$TOC_DEPTH" -gt 0 ]] && PANDOC_ARGS+=(--toc --toc-depth="$TOC_DEPTH")
+pandoc "$MERGED_MD" "${PANDOC_ARGS[@]}"
+
+# Step 3: inject preset show-rules + CJK/table/outline fixes
+python3 "$INJECT" "$MERGED_TYP" "$STYLE" "$TOC_DEPTH" "$PRESETS_DIR"
+
+# Step 4: typst compile (native in-document TOC + side-panel bookmarks)
+typst compile "$MERGED_TYP" "$OUTPUT"
+
+# Report
+[[ ! -f "$OUTPUT" ]] && { echo "❌ PDF not created" >&2; exit 1; }
+SIZE=$(stat -f%z "$OUTPUT" 2>/dev/null || stat -c%s "$OUTPUT")
+PAGES=$(command -v pdfinfo >/dev/null && pdfinfo "$OUTPUT" 2>/dev/null | awk '/^Pages:/ {print $2}' || echo "?")
+BOOKMARKS="?"
+[[ -n "$PYFITZ" ]] && BOOKMARKS=$("$PYFITZ" -c "import fitz; print(len(fitz.open('$OUTPUT').get_toc()))" 2>/dev/null || echo "?")
+
+echo
+echo "✅ done"
+echo "   path:     $OUTPUT"
+echo "   size:     $(numfmt --to=iec --suffix=B "$SIZE" 2>/dev/null || echo "${SIZE} bytes")"
+echo "   pages:    $PAGES"
+echo "   outline:  $BOOKMARKS entries"
+[[ "$SIZE" -lt 10240 ]] && echo "⚠️  PDF < 10 KB — content may be missing" >&2
+exit 0

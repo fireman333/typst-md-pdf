@@ -1,0 +1,11 @@
+# build intermediates (left next to input for debug, not committed)
+_merged.md
+_merged.typ
+
+# generated PDFs
+*.pdf
+
+# python / os cruft
+__pycache__/
+*.pyc
+.DS_Store
